@@ -20,10 +20,12 @@ let difficultyColors
 let selectedDifficulty
 let undiscovered
 let solver = null
-let tilesToClick = null
-let clickIndex = 0
+let aiMove = false
+let awaitingPick = false
 let randomClick = false
 let randomProb = 0
+let debugMode = false
+let debugButtonEl = null
 var bombsLeft
 var clickFlagsButton
 var solverLoader
@@ -95,7 +97,11 @@ function createBoard(){
     var mediumButton = createMenuButton("Medium", "difficulty", 50, makebombs)
     var hardButton = createMenuButton("Hard", "difficulty", 80, makebombs)
     var expertButton = createMenuButton("Expert", "difficulty", 120, makebombs)
-    var solveButton = createMenuButton("Solve ", "solver", "solve", startSolver)
+    var solveButton = createMenuButton("Solve", "solver", "solve", startSolver)
+    solveButton.title = "Full solve: the AI plays to the end and guesses when it has to"
+    var debugButton = createMenuButton("Debug", "solver", "debug", startDebugSolver)
+    debugButton.title = "Debug: the AI stops at each guess and shows the odds for you to pick"
+    debugButtonEl = debugButton
     clickFlagsButton = createMenuButton("","toggleFlag", 0, toggleFlags)
     clickFlagsButton.style.backgroundSize = boxWidth+ "px " + boxWidth + "px"
     clickFlagsButton.style.backgroundImage = "URL('Images/flag.jpeg')"
@@ -164,9 +170,10 @@ function createBoard(){
     
 
     var headerRow = table.insertRow();
-    var menu = [easyButton,mediumButton,hardButton,expertButton, bombsLeft, solveButton]
+    var menu = [easyButton,mediumButton,hardButton,expertButton, bombsLeft, debugButton, solveButton]
     
-    var start = Math.floor((Math.floor(width/3) - 4) / 2)
+    // keep the menu out of the last header cell: at some widths it has one tile column, and a button there widens that column
+    var start = Math.max(0, Math.min(Math.floor((Math.floor(width/3) - 4) / 2), Math.ceil(width/3) - 1 - menu.length))
     console.log(start)
     var j = 0
     for (j; j < width;) {
@@ -245,6 +252,7 @@ function makebombs(event){
             bombNumber = numberOfBombs;
         }
     }else{
+        clearSolver() // a difficulty button ends a running solver; the solver's own first click also calls makebombs
         bombNumber = parseInt(event.target.value);
         selectedDifficulty = event.target.id
         for (var key in difficulty) {
@@ -353,16 +361,19 @@ function alertWithMessage(message, type){
 
 function checkWin(){
 
-    let count = 0;
+    let flags = 0;
+    let flaggedBombs = 0;
     for(let i = 0; i < height; i++){
         for(let j = 0; j < width; j++){
-            if(board[i][j].flagged && board[i][j].type == "bomb"){
-                count++;
+            if(board[i][j].flagged){
+                flags++;
+                if(board[i][j].type == "bomb"){
+                    flaggedBombs++;
+                }
             }
-       
         }
     }
-    if(count == numberOfBombs){
+    if(flags == numberOfBombs && flaggedBombs == numberOfBombs){
         gameInProgress = false
         clearSolver()
         alertWithMessage("Congratulations: You win", true);
@@ -386,9 +397,12 @@ function checkWin(){
 
 function loose(){
     clearSolver()
+    endGuessPause()
     let message 
     if(randomClick){
         message = "Oops, the AI hit a mine! Based on the current tiles available, the AI had a " + (randomProb * 100).toFixed(2) + "% chance of hitting bomb."
+    }else if(aiMove){
+        message = "Oops, the AI hit a mine on a move it thought was safe."
     }else{
         message = "Oops, you hit a mine! Better luck next time."  
     }
@@ -459,8 +473,10 @@ function clicked(MouseEvent){
      y = parseInt(MouseEvent.target.id);
      x = parseInt(MouseEvent.target.value);
     }
+    const resumeAfterPick = awaitingPick && MouseEvent.button != 2 && !placeFlags && isUnclickedTile(x,y)
+    if(resumeAfterPick) endGuessPause()
     if(MouseEvent.button == 2 || placeFlags){
-        if(gameInProgress && !firstClick){
+        if(gameInProgress && !firstClick && solver == null){
             flagButton(x,y);
         }
     }else{
@@ -469,7 +485,7 @@ function clicked(MouseEvent){
             if(firstClick){
                 board[x][y].type = "cleared";
                 first(x,y);
-                board[x][y].bombsTouching = select(x,y);
+                board[x][y].bombsTouching = checkBeside(x,y);
                 firstClick = false;
 
             }else{
@@ -481,6 +497,7 @@ function clicked(MouseEvent){
        
     }
     drawMinesweeper();
+    if(resumeAfterPick && gameInProgress) runSolver()
 }
 
 function clear(i,j){
@@ -579,26 +596,24 @@ function clickUndiscovered(xValue, yValue, bombsRemaining, i, j){
 }
 
 
-function startSolver(){
+function startSolver(){ // full solve: guesses for itself
+    debugMode = false
+    runSolver()
+}
 
-    for(let i = 0; i < height; i++){
-        for(let j = 0; j < width; j++){
-            if(board[i][j].flagged){
-                flagButton(i,j);
-            }
-        }
-    }
-
+function startDebugSolver(){ // debug: stops at each guess so the player can pick the tile
+    debugMode = true
     runSolver()
 }
 
 function runSolver(){
+    endGuessPause()
     if(placeFlags){
         clickFlagsButton.click()
     }
     clearSolver()
     solverLoader.style.visibility = "visible";
-    solver = setInterval(solve, 10);
+    solver = setInterval(solveTick, 10);
 }
 
 
@@ -664,74 +679,20 @@ function solve(){
                     }
                 }
 
-                if(undiscoveredTiles > 0 && bombTiles > 1){
-                    solution = actOnNeighbours(1,i,j,bombTiles, solveSelfLimit, true)
-                    if(solution){
-                        break findButton
-                    }
-                }
             }
         }
     }
-    if(!solution) // if no progress was made last loop, solve using bruteforce
-        bruteForce()
+    if(!solution) solution = solveSubsets()
+    if(!solution) bruteForce()
 }
 
-function solveSelfLimit(a,b,bombTiles, i,j){ // the current tile may require more bombs then the neighbour can have, making non-shared tiles bombs
-
-    let radius = 2
-    let shared = 0
-    let notShared = 0
-    let remainingSquares = 0
-    let bombs = board[a][b].bombsTouching
-
-    if(!(bombs > 0)){
-        return false
+function solveTick(){ // marks clicks made by the solver, so a mine it hits is reported as its own
+    aiMove = true
+    try{
+        solve()
+    }finally{
+        aiMove = false
     }
-
-    for(let x = (-1 - radius); x < (2 + radius); x++){
-        for(let y = (-1 - radius); y < (2 + radius); y++){
-            let xValue = i+x;
-            let yValue = j+y;
-            if(xValue >= 0 && xValue < height && yValue >= 0 && yValue < width){
-
-                if(isUnclickedTile(xValue,yValue)){
-                    if(isTouching(xValue, yValue, a, b) && isTouching(xValue, yValue, i, j)){
-                        shared++
-                    }else if (isTouching(xValue, yValue, a, b) && !isTouching(xValue, yValue, i, j)){
-                        notShared++
-                    }else{
-                        remainingSquares++
-                    }
-                }else if(board[xValue][yValue].flagged){
-                    if(isTouching(xValue, yValue, a, b)){
-                        bombs--
-                    }
-                }
-            }
-        }
-    }
-
-    if((notShared == 0 && shared > 0 && bombs == 1 && remainingSquares < bombTiles) ){
-        for(let x = -1; x < 2; x++){
-            for(let y = -1; y < 2; y++){
-                let xValue = i+x;
-                let yValue = j+y;
-                if(xValue >= 0 && xValue < height && yValue >= 0 && yValue < width){
-                    if(isTouching(xValue, yValue, a, b)){
-                        continue
-                    }
-                    if(isUnclickedTile(xValue,yValue)){
-                        flagButton(xValue,yValue);
-                        return true
-                    }
-                }
-            }
-        }
-    }
-
-    return false
-
 }
 
 function isTouching(i1, j1, i2, j2){
@@ -799,386 +760,293 @@ function isTouchingBomb(i,j){
     return false
 }
 
-function isBoundaryTile(i,j){
-    if(!isUnclickedTile(i,j))
-        return false
-
-    return actOnNeighbours(0,i,j,0,isTouchingBomb, true)
-}
-
 function isUnclickedTile(i,j){
     return (board[i][j].bombsTouching == null && (!board[i][j].flagged) && board[i][j].type != "cleared")
 }
 
-function isTouching(i,j,x,y){
-    return (Math.max(Math.abs(i-x), Math.abs(j-y)) == 1)
+
+
+const ENUMERATION_BUDGET = 1000000 // search nodes per move; past this the AI guesses at random
+
+function frontierConstraints(){ // one entry per revealed number that still touches unknown tiles
+    const constraints = []
+    for(let i = 0; i < height; i++){
+        for(let j = 0; j < width; j++){
+            if(!isTouchingBomb(i,j)) continue
+            let mines = board[i][j].bombsTouching
+            const cells = []
+            for(let x = -1; x < 2; x++){
+                for(let y = -1; y < 2; y++){
+                    const a = i + x
+                    const b = j + y
+                    if((x == 0 && y == 0) || a < 0 || a >= height || b < 0 || b >= width) continue
+                    if(board[a][b].flagged){
+                        mines--
+                    }else if(isUnclickedTile(a,b)){
+                        cells.push(a * width + b)
+                    }
+                }
+            }
+            if(cells.length > 0) constraints.push({cells, set: new Set(cells), mines})
+        }
+    }
+    return constraints
 }
 
-
-function findSubsections(tiles) {
-    const subSections = [];
-    const visited = new Set();
-    
-
-    function dfs(tile, subsection) {
-        visited.add(tile);
-        subsection.push(tile);
-        
-        for (const nextTile of tiles) {
-            if (visited.has(nextTile)) continue;
-            if (isTouching(tile.height,tile.width,nextTile.height, nextTile.width)) {
-                dfs(nextTile, subsection);
+function solveSubsets(){ // subset rule: if A's unknowns all touch B, B's extra unknowns hold (B - A) mines
+    const constraints = frontierConstraints()
+    for(const a of constraints){
+        for(const b of constraints){
+            if(b.cells.length <= a.cells.length || !a.cells.every(id => b.set.has(id))) continue
+            const extra = b.cells.filter(id => !a.set.has(id))
+            const need = b.mines - a.mines
+            if(need == 0 || need == extra.length){
+                const i = Math.floor(extra[0] / width)
+                const j = extra[0] % width
+                if(need == 0){
+                    board[i][j].button.click()
+                }else{
+                    flagButton(i, j)
+                }
+                return true
             }
         }
     }
-    
-    for (const tile of tiles) {
-        if (visited.has(tile)) continue;
-        const subsection = [];
-        dfs(tile, subsection);
-        subSections.push(subsection);
-    }
-
-    subSections.sort((a, b) => a.length - b.length);
-    
-    return subSections;
+    return false
 }
 
+function components(constraints){ // groups of unknown tiles linked through a shared number
+    const parent = new Map()
+    const find = id => (parent.get(id) === id ? id : find(parent.get(id)))
+    for(const c of constraints){
+        for(const id of c.cells) if(!parent.has(id)) parent.set(id, id)
+        for(const id of c.cells) parent.set(find(id), find(c.cells[0]))
+    }
+    const groups = new Map()
+    for(const id of parent.keys()){
+        const root = find(id)
+        if(!groups.has(root)) groups.set(root, {cells: [], cons: []})
+        groups.get(root).cells.push(id)
+    }
+    for(const c of constraints) groups.get(find(c.cells[0])).cons.push(c)
+    return [...groups.values()]
+}
 
-function makeSubBoard(minY, maxY, minX, maxX){
-    var subBoard = []
-    
+function countConfigurations(comp, budget){ // N[f]: arrangements with f mines; T[k][f]: those where cell k is a mine
+    const cells = comp.cells.sort((a, b) => a - b)
+    const index = new Map(cells.map((id, k) => [id, k]))
+    const n = cells.length
+    const need = []
+    const left = []
+    const mined = []
+    const cellCons = cells.map(() => [])
+    comp.cons.forEach((c, ci) => {
+        need.push(c.mines)
+        left.push(c.cells.length)
+        mined.push(0)
+        for(const id of c.cells) cellCons[index.get(id)].push(ci)
+    })
+    const val = new Uint8Array(n)
+    const N = new Float64Array(n + 1)
+    const T = cells.map(() => new Float64Array(n + 1))
+    let aborted = false
 
-    var _minHeight = Math.max(0,minY-2)
-    var _maxHeight = Math.min(height,maxY+2)
-
-    var _minWidth = Math.max(0,minX-2)
-    var _maxWidth = Math.min(width,maxX+2)
-
-
-    for(let i = _minHeight; i <= _maxHeight; i++){
-        subBoard[i] = []
-        for(let j = _minWidth; j <= _maxWidth; j++){
-            if(i >= 0 && i < height && j >= 0 && j < width){
-
-                let tile = Object.assign({}, board[i][j])
-                subBoard[i][j] = tile
-                subBoard[i][j].button = {"height": i, "width": j}
+    const search = (k, f) => {
+        if(aborted) return
+        if(--budget.left < 0){
+            aborted = true
+            return
+        }
+        if(k == n){
+            N[f]++
+            for(let t = 0; t < n; t++) if(val[t]) T[t][f]++
+            return
+        }
+        for(const v of [1, 0]){
+            for(const ci of cellCons[k]){
+                left[ci]--
+                mined[ci] += v
+            }
+            let ok = true
+            for(const ci of cellCons[k]){
+                if(mined[ci] > need[ci] || mined[ci] + left[ci] < need[ci]) ok = false
+            }
+            if(ok){
+                val[k] = v
+                search(k + 1, f + v)
+            }
+            for(const ci of cellCons[k]){
+                left[ci]++
+                mined[ci] -= v
             }
         }
     }
-    return subBoard
+    search(0, 0)
+    return aborted ? null : {cells, N, T}
 }
 
+function normalise(m){ // scale so the largest count is 1; the same scale cancels in every ratio
+    const s = Math.max(...m.N)
+    if(!(s > 0)) return false
+    m.N = m.N.map(x => x / s)
+    m.T = m.T.map(t => t.map(x => x / s))
+    return true
+}
 
-function clickBoard() {
-    if(tilesToClick == null){
-        clearSolver()
-        runSolver()
-    }else{
-        tilesToClick[clickIndex].button.click()
-        clickIndex -= 1
-        if(clickIndex == -1){
-            tilesToClick = null
+function polyMul(a, b){
+    const out = new Float64Array(a.length + b.length - 1)
+    for(let i = 0; i < a.length; i++){
+        if(a[i] == 0) continue
+        for(let j = 0; j < b.length; j++) out[i + j] += a[i] * b[j]
+    }
+    return out
+}
+
+function tileAt(id){
+    return board[Math.floor(id / width)][id % width]
+}
+
+function askForGuess(odds){ // no proof left
+    let best = null
+    for(const [id, p] of odds){
+        if(best === null || p < odds.get(best)) best = id
+    }
+    if(!debugMode){
+        guessAt(best, odds.get(best))
+        return
+    }
+    clearSolver()
+    awaitingPick = true
+    for(const [id, p] of odds){
+        const button = tileAt(id).button
+        const label = p < 0.001 ? "<0.1%" : (p * 100).toFixed(1) + "%"
+        button.innerHTML = label
+        button.style.fontSize = "8px"
+        button.title = label + " chance of a mine"
+        if(id === best) button.style.outline = "2px solid red"
+    }
+    debugButtonEl.textContent = "Pick a tile"
+}
+
+function guessAt(id, p){ // full solve's guess with no proof behind it; a loss message shows its odds
+    randomClick = true
+    randomProb = p
+    tileAt(id).button.click()
+    randomClick = false
+}
+
+function endGuessPause(){ // removes the odds labels; runs before the player's pick is processed
+    if(!awaitingPick) return
+    awaitingPick = false
+    for(let i = 0; i < height; i++){
+        for(let j = 0; j < width; j++){
+            if(board[i][j].bombsTouching == null && board[i][j].type != "cleared"){
+                const button = board[i][j].button
+                button.innerHTML = ""
+                button.title = ""
+                button.style.outline = ""
+                button.style.fontSize = ""
+            }
         }
     }
+    debugButtonEl.textContent = "Debug"
 }
 
 function bruteForce(){
+    if(!gameInProgress) return
 
-    if(!gameInProgress)
-        return
-
-    let boundaryTiles = []
-    let unClickedTiles = []
-
+    const constraints = frontierConstraints()
+    const frontier = new Set(constraints.flatMap(c => c.cells))
+    const unknown = []
+    const interior = []
     for(let i = 0; i < height; i++){
         for(let j = 0; j < width; j++){
-
-            const tile = {"height": i, "width": j}
-
-            if(isBoundaryTile(i,j)){
-                boundaryTiles.push(tile)
-            }else if(isUnclickedTile(i,j)){
-                unClickedTiles.push(tile)
+            if(isUnclickedTile(i,j)){
+                const id = i * width + j
+                unknown.push(id)
+                if(!frontier.has(id)) interior.push(id)
             }
         }
     }
+    if(unknown.length == 0) return
 
-    let subSections
-    if(undiscovered < 10){
-        subSections = [boundaryTiles]
-    }else{
-        subSections = findSubsections(boundaryTiles)
+    const density = undiscovered / unknown.length
+    const guessRandomly = () => {
+        console.log("Search too large for an exact answer, asking the player")
+        askForGuess(new Map(unknown.map(id => [id, density])))
     }
 
-
-    console.log(subSections.length + " subsections found")
-    let bombsProbArray = []
-    let solved = false;
-    let combinationsFound = []
-    let minimumRequired = 0
-    for (const subSection of subSections) {
-
-        if(subSection.length > 41){
-            continue
-        }else if(subSection.length <= 1){
-            continue
-        }
-
-        let possibleBombs = new Set()
-        let possibleBombsArray = []
-        let attempts = [0]
-        let minBombs = [undiscovered]
-        if(!gameInProgress)
+    const budget = {left: ENUMERATION_BUDGET}
+    const models = []
+    for(const comp of components(constraints)){
+        const m = countConfigurations(comp, budget)
+        if(!m || !normalise(m)){
+            guessRandomly()
             return
-
-        let minHeight = subSection[0].height
-        let maxHeight = minHeight
-
-        let minWidth = subSection[0].width
-        let maxWidth = minWidth
-
-
-        for(const tile of subSection){
-            if(tile.height < minHeight)
-                minHeight = tile.height
-            if(tile.height > maxHeight)
-                maxHeight = tile.height
-            if(tile.width < minWidth)
-                minWidth = tile.width
-            if(tile.width > maxWidth)
-                maxWidth = tile.width
         }
-
-        let subBoard = makeSubBoard(minHeight, maxHeight, minWidth, maxWidth)
-        console.log("Attempting bruteforce for " + subSection.length + " tile large section")
-        bruteForceRecursive(subSection, subBoard,minHeight,minWidth, maxHeight - minHeight,maxWidth-minWidth, 0, possibleBombs, 0, possibleBombsArray, attempts, minBombs) // fill possible bombs with valid bomb loctations
-        
-        if(possibleBombsArray.length > 0){
-            combinationsFound.push(attempts[0])
-            console.log(attempts[0] + " different bomb combinations were found")
-            console.log(minBombs[0] + " is the minimum number of bombs for a solution")
-            minimumRequired += minBombs[0]
-            bombsProbArray.push(possibleBombsArray)
-        }
-        if(possibleBombs.size != 0 && gameInProgress){
-            tilesToClick = []
-            clickIndex = -1
-            for(const tile of subSection){
-                if(possibleBombs.has(subBoard[tile.height][tile.width].button))
-                    continue
-
-                tilesToClick.push(board[tile.height][tile.width])
-                clickIndex++
-                solved = true
-                if(solved){
-                    clearSolver()
-                    solverLoader.style.visibility = "visible";
-                    if(placeFlags){
-                        clickFlagsButton.click()
-                    }
-                    solver = setInterval(clickBoard, 10);
-                    return
-                }
-            }
-        }
-    }
-    
-    if(!solved && bombsProbArray.length > 0){
-        let lowestProb = Infinity
-        let selection = null
-        
-        for(let i = 0; i < bombsProbArray.length; i++){
-            const bombs = bombsProbArray[i]
-        
-            let occurances = countCoordinates(bombs)
-            let minCount = Infinity;
-            let argMin = null;
-            let maxCount = -Infinity
-           
-            for (let tile in occurances) {
-
-                if (occurances[tile] < minCount) {
-                    minCount = occurances[tile];
-                    argMin = tile;
-                }
-
-                if (occurances[tile] > maxCount) {
-                    maxCount = occurances[tile];
-                }
-                
-        
-            }
-            // console.log(minCount)
-            // console.log(combinationsFound[i])
-            if( (minCount /combinationsFound[i]) < lowestProb || selection == null){
-                lowestProb = minCount / combinationsFound[i]
-                selection = argMin
-            }
-
-
-        }
-
-        let [x, y] = selection.split(',').map(Number);
-        if(unClickedTiles.length > 0){
-            let randomUnclikedProb = (undiscovered - minimumRequired) / unClickedTiles.length
-            //console.log(randomUnclikedProb)
-            if(randomUnclikedProb < lowestProb){
-                console.log("Non-Boundary tile had lower prob " + randomUnclikedProb +  " vs " + lowestProb)
-                lowestProb = randomUnclikedProb
-                let randomTile = unClickedTiles[Math.floor(Math.random()*unClickedTiles.length)];
-                x = randomTile.height;
-                y = randomTile.width;
-            }
-        }
-            
-
-        console.log("No Solution going to click lowest prob")
-        randomClick = true
-        randomProb = lowestProb
-        board[x][y].button.click()
-        randomClick = false
-
-    }else{
-
-        console.log("Subsection is too long to solve ")
-        let randomUnclikedProb = (undiscovered) / unClickedTiles.length
-        let lowestProb = randomUnclikedProb
-        let randomTile = unClickedTiles[Math.floor(Math.random()*unClickedTiles.length)];
-        let x = randomTile.height;
-        let y = randomTile.width;
-            
-        randomClick = true
-        randomProb = lowestProb
-        board[x][y].button.click()
-        randomClick = false
+        models.push(m)
     }
 
-    
+    // Weight each arrangement by the ways the other mines can fill the interior tiles.
+    const mineLeft = undiscovered
+    const I = interior.length
+    const logFact = [0]
+    for(let n = 1; n <= unknown.length; n++) logFact[n] = logFact[n - 1] + Math.log(n)
+    const weight = F => {
+        const k = mineLeft - F
+        return (k < 0 || k > I) ? 0 : Math.exp(logFact[I] - logFact[k] - logFact[I - k])
+    }
 
-    
-
-}
-
-function bruteForceRecursive(subSection, _board,minHeight, minWidth, height_b, width_b, k, possibleBombs, newBombs, possibleBombsArray, attempts, minBombs){
-    if(!checkBoardValidity(_board, minHeight, minWidth, height_b, width_b))
-        return
-
-    if(newBombs > bombsLeft){
+    let all = Float64Array.of(1)
+    for(const m of models) all = polyMul(all, m.N)
+    let Z = 0
+    let expectedInFrontier = 0
+    for(let F = 0; F < all.length; F++){
+        const w = all[F] * weight(F)
+        Z += w
+        expectedInFrontier += w * F
+    }
+    if(!(Z > 0) || !isFinite(Z)){
+        guessRandomly()
         return
     }
 
-    if(k == subSection.length){ // a valid solution was found for this subsection of boundary tiles
-        for (const tile of subSection){
-            if(_board[tile.height][tile.width].flagged){
-                possibleBombs.add(_board[tile.height][tile.width].button) // add the bomb tiles to the set (no duplicates)
-                possibleBombsArray.push(_board[tile.height][tile.width].button) 
-            }
+    const prob = new Map()
+    models.forEach((m, c) => {
+        let others = Float64Array.of(1)
+        models.forEach((o, d) => {
+            if(d !== c) others = polyMul(others, o.N)
+        })
+        m.cells.forEach((id, k) => {
+            const conv = polyMul(m.T[k], others)
+            let mass = 0
+            for(let F = 0; F < conv.length; F++) mass += conv[F] * weight(F)
+            prob.set(id, mass / Z)
+        })
+    })
+    const interiorProb = I > 0 ? (mineLeft - expectedInFrontier / Z) / I : 1
 
-            if(minBombs[0] > newBombs){
-                minBombs[0] = newBombs
-            }
+    let safe = null
+    let mine = null
+    for(const [id, p] of prob){
+        if(p < 1e-9){
+            safe = id
+            break
         }
+        if(p > 1 - 1e-9 && mine === null) mine = id
+    }
 
-        attempts[0] = attempts[0] + 1
+    if(safe !== null){
+        tileAt(safe).button.click()
         return
     }
-
-    let tileCoord = subSection[k] // either the boundary  tile is a mine or not. Try both
-    let x = tileCoord.height
-    let y = tileCoord.width
-
-    _board[x][y].flagged = true // try with it being a mine
-    bruteForceRecursive(subSection, _board, minHeight, minWidth, height_b, width_b, k+1,possibleBombs, newBombs+1, possibleBombsArray, attempts, minBombs)
-    _board[x][y].flagged = false
-    _board[x][y].knownEmpty = true // try with it being a known empty
-    bruteForceRecursive(subSection, _board, minHeight, minWidth, height_b, width_b, k+1, possibleBombs, newBombs,possibleBombsArray, attempts,minBombs)
-    _board[x][y].knownEmpty = false
-}
-
-function countCoordinates(tiles) {
-    let count = {};
-    for (let i = 0; i < tiles.length; i++) {
-        let tile = tiles[i];
-        let key = `${tile.height},${tile.width}`;
-        if (count[key]) {
-            count[key]++;
-        } else {
-            count[key] = 1;
-        }
+    if(mine !== null){
+        flagButton(Math.floor(mine / width), mine % width)
+        return
     }
-    return count;
-}
-
-
-function checkAroundTile(_board, i, j){
-
-    let neighbours = 0
-    let flags = 0
-    let undiscoveredTiles = 0
-    let knownEmpty = 0
-
-    for(let x = -1; x < 2; x++){
-        for(let y = -1; y < 2; y++){
-            if(x != 0 || y != 0 ){
-                let xValue = i+x;
-                let yValue = j+y;
-                if(xValue >= 0 && xValue < height && yValue >= 0 && yValue < width){
-                    tile = _board[xValue][yValue]
-                    
-                    if(tile.bombsTouching != null && tile.bombsTouching != 0){
-                        neighbours++;
-                    }else if(tile.flagged){
-                        flags++;
-                    }else if(tile.bombsTouching == null){
-                        undiscoveredTiles++;  
-                        if(tile.knownEmpty){
-                            knownEmpty++;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    return [neighbours, flags, undiscoveredTiles, knownEmpty]
-}
-
-
-function checkBoardValidity(_board, minY, minX, heightY, widthX){
-    
-    let _minHeight = Math.max(0,minY-1)
-    let _maxHeight = Math.min(height-1,minY+heightY+1)
-
-    let _minWidth = Math.max(0,minX-1)
-    let _maxWidth = Math.min(width-1,minX+widthX+1)
-
-    for(let i = _minHeight; i <= (_maxHeight); i++){
-        for(let j = _minWidth; j <= (_maxWidth); j++){
-            let tile = _board[i][j]
-
-            if(tile.bombsTouching != 0 && tile.bombsTouching != null){
-                let status = checkAroundTile(_board, i, j)
-
-                let flagCount = status[1]
-                let undiscoveredTiles = status[2]
-                let knownEmpty = status[3]
-                
-                //check 1 - are too many bombs toching this tile
-                if(flagCount > tile.bombsTouching){
-                    return false
-                }
-
-                //check 2 - have we assumed too many tiles are not bombs
-                if( (undiscoveredTiles - knownEmpty ) < (tile.bombsTouching- flagCount) ){ // maybe - flagCount
-                    return false
-                }
-            }
-        }
-    }
-
-    return true
+    const odds = new Map()
+    for(const id of unknown) odds.set(id, frontier.has(id) ? prob.get(id) : interiorProb)
+    askForGuess(odds)
 }
 
 createBoard();
